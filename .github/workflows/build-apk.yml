@@ -1,0 +1,215 @@
+name: Build EF Persian APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Locate Flutter project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ -f "$GITHUB_WORKSPACE/pubspec.yaml" ]; then
+            PROJECT_DIR="$GITHUB_WORKSPACE"
+          else
+            mkdir -p "$GITHUB_WORKSPACE/extracted_source"
+
+            ZIP_FILE="$(find "$GITHUB_WORKSPACE" -type f -name 'EF-Persian-Phase8-UI-UX-DataSaver.zip' -print -quit)"
+            if [ -z "$ZIP_FILE" ]; then
+              ZIP_FILE="$(find "$GITHUB_WORKSPACE" -type f -name '*.zip' -print -quit)"
+            fi
+
+            if [ -z "$ZIP_FILE" ]; then
+              echo "ERROR: No pubspec.yaml or source ZIP was found."
+              exit 1
+            fi
+
+            echo "Extracting source archive: $ZIP_FILE"
+            unzip -oq "$ZIP_FILE" -d "$GITHUB_WORKSPACE/extracted_source"
+
+            PROJECT_FILE="$(find "$GITHUB_WORKSPACE/extracted_source" -type f -name pubspec.yaml -not -path '*/.dart_tool/*' -print -quit)"
+            if [ -z "$PROJECT_FILE" ]; then
+              echo "ERROR: pubspec.yaml was not found inside the source archive."
+              exit 1
+            fi
+
+            PROJECT_DIR="$(dirname "$PROJECT_FILE")"
+          fi
+
+          test -f "$PROJECT_DIR/pubspec.yaml"
+          test -f "$PROJECT_DIR/lib/main.dart"
+          test -f "$PROJECT_DIR/lib/api.dart"
+          test -f "$PROJECT_DIR/assets/icons/app_icon_source.png"
+          test -f "$PROJECT_DIR/assets/icons/verified_badge.png"
+
+          echo "Flutter project directory: $PROJECT_DIR"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+      - name: Generate Android platform files if missing
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -d android ]; then
+            flutter create . --platforms=android --org com.efpersian --project-name ef_persian
+          fi
+
+          rm -f test/widget_test.dart
+          if [ -d test ] && [ -z "$(find test -type f -print -quit)" ]; then
+            rmdir test
+          fi
+
+      - name: Ensure Android SDK 36 is installed
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [ -z "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}" -type f -name sdkmanager -print -quit 2>/dev/null || true)"
+          fi
+          if [ -z "$SDKMANAGER" ]; then
+            echo "ERROR: Android sdkmanager was not found."
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "platforms;android-36"
+
+      - name: Install Flutter dependencies
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: flutter pub get
+
+      # The previous workflow changed only android/app. The failing AAR check
+      # names :file_picker, so its own Gradle module (in Pub cache) must also
+      # compile against API 36. Patch all Android plugin modules after pub get.
+      - name: Set app and plugin compile SDK to 36
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          import os
+          import re
+
+          project = Path.cwd()
+          pub_cache = Path(os.environ.get("PUB_CACHE", str(Path.home() / ".pub-cache")))
+          roots = [project / "android", pub_cache / "hosted" / "pub.dev"]
+          gradle_files = set()
+          for root in roots:
+              if root.exists():
+                  gradle_files.update(root.rglob("build.gradle"))
+                  gradle_files.update(root.rglob("build.gradle.kts"))
+
+          if not gradle_files:
+              raise SystemExit("ERROR: No Android Gradle files found to patch.")
+
+          # Handles Groovy and Kotlin DSL forms, including values supplied by
+          # Flutter such as flutter.compileSdkVersion.
+          setting = re.compile(
+              r"(?m)^(?P<prefix>[ \t]*compileSdk(?:Version)?[ \t]*(?:=[ \t]*)?)(?P<value>[^\r\n]+)$"
+          )
+          changed = []
+          for path in sorted(gradle_files):
+              original = path.read_text(encoding="utf-8")
+              updated, count = setting.subn(lambda m: m.group("prefix") + "36", original)
+              if count:
+                  path.write_text(updated, encoding="utf-8")
+                  changed.append((path, count))
+
+          app_gradle = next((p for p in [project / "android/app/build.gradle.kts", project / "android/app/build.gradle"] if p.is_file()), None)
+          if app_gradle is None:
+              raise SystemExit("ERROR: android/app Gradle file is missing.")
+
+          app_text = app_gradle.read_text(encoding="utf-8")
+          if not re.search(r"(?m)^\s*compileSdk(?:Version)?\s*(?:=\s*)?36\s*$", app_text):
+              raise SystemExit(f"ERROR: App compileSdk is not 36 in {app_gradle}.")
+
+          picker_gradle = [p for p in gradle_files if "file_picker-" in str(p) and p.name in ("build.gradle", "build.gradle.kts")]
+          if not picker_gradle:
+              raise SystemExit("ERROR: file_picker Gradle module was not found in Pub cache.")
+          picker_verified = False
+          for path in picker_gradle:
+              content = path.read_text(encoding="utf-8")
+              if re.search(r"(?m)^\s*compileSdk(?:Version)?\s*(?:=\s*)?36\s*$", content):
+                  picker_verified = True
+                  print(f"Verified file_picker compileSdk 36: {path}")
+          if not picker_verified:
+              raise SystemExit("ERROR: file_picker module did not end up with compileSdk 36.")
+
+          print(f"Patched {len(changed)} Android Gradle files:")
+          for path, count in changed:
+              print(f"  {path}: updated {count} compileSdk setting(s)")
+          print(f"Verified app compileSdk 36: {app_gradle}")
+          PYCODE
+
+      - name: Ensure internet permission for release APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          if not manifest.is_file():
+              raise SystemExit("ERROR: AndroidManifest.xml was not generated.")
+
+          content = manifest.read_text(encoding="utf-8")
+          permissions = ['android.permission.INTERNET', 'android.permission.REQUEST_INSTALL_PACKAGES']
+          for permission in permissions:
+              if permission not in content:
+                  updated, count = re.subn(
+                      r'(<manifest\b[^>]*>)',
+                      r'\1\n    <uses-permission android:name="' + permission + '" />',
+                      content,
+                      count=1,
+                  )
+                  if count != 1:
+                      raise SystemExit(f"ERROR: Could not insert {permission} into AndroidManifest.xml.")
+                  content = updated
+          manifest.write_text(content, encoding="utf-8")
+          for permission in permissions:
+              if permission not in manifest.read_text(encoding="utf-8"):
+                  raise SystemExit(f"ERROR: {permission} is still missing.")
+          print("Verified: internet and package-install permissions are present.")
+          PY
+
+      - name: Generate launcher icons
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: dart run flutter_launcher_icons
+
+      - name: Analyze Flutter project
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: flutter analyze --no-fatal-infos
+
+      - name: Build release APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: flutter build apk --release
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: EF-Persian-APK
+          path: ${{ env.PROJECT_DIR }}/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+          
