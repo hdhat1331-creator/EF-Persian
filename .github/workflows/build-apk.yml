@@ -1,0 +1,305 @@
+name: Build EF Persian APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: 3.50.4
+          cache: true
+
+      - name: Locate Flutter project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ -f "$GITHUB_WORKSPACE/pubspec.yaml" ]; then
+            PROJECT_DIR="$GITHUB_WORKSPACE"
+          else
+            mkdir -p "$GITHUB_WORKSPACE/extracted_source"
+
+            ZIP_FILE="$(find "$GITHUB_WORKSPACE" -type f -name 'EF-Persian-Final-Source.zip' -print -quit)"
+            if [ -z "$ZIP_FILE" ]; then
+              ZIP_FILE="$(find "$GITHUB_WORKSPACE" -type f -name 'EF-Persian-Phase8-UI-UX-DataSaver.zip' -print -quit)"
+            fi
+            if [ -z "$ZIP_FILE" ]; then
+              ZIP_FILE="$(find "$GITHUB_WORKSPACE" -type f -name '*.zip' -print -quit)"
+            fi
+
+            if [ -z "$ZIP_FILE" ]; then
+              echo "ERROR: No pubspec.yaml or source ZIP was found."
+              exit 1
+            fi
+
+            echo "Extracting source archive: $ZIP_FILE"
+            unzip -oq "$ZIP_FILE" -d "$GITHUB_WORKSPACE/extracted_source"
+
+            PROJECT_FILE="$(find "$GITHUB_WORKSPACE/extracted_source" -type f -name pubspec.yaml -not -path '*/.dart_tool/*' -print -quit)"
+            if [ -z "$PROJECT_FILE" ]; then
+              echo "ERROR: pubspec.yaml was not found inside the source archive."
+              exit 1
+            fi
+
+            PROJECT_DIR="$(dirname "$PROJECT_FILE")"
+          fi
+
+          test -f "$PROJECT_DIR/pubspec.yaml"
+          test -f "$PROJECT_DIR/lib/main.dart"
+          test -f "$PROJECT_DIR/lib/api.dart"
+          test -f "$PROJECT_DIR/assets/icons/app_icon_source.png"
+          test -f "$PROJECT_DIR/assets/icons/verified_badge.png"
+
+          echo "Flutter project directory: $PROJECT_DIR"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+      - name: Generate Android platform files if missing
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -d android ]; then
+            flutter create . --platforms=android --org com.efpersian --project-name ef_persian
+          fi
+
+          # flutter create may add its generic starter test, which expects MyApp.
+          # EF Persian uses EFPersianApp and this archive contains no project tests.
+          rm -f test/widget_test.dart
+          if [ -d test ] && [ -z "$(find test -type f -print -quit)" ]; then
+            rmdir test
+          fi
+
+      - name: Set Android application display name
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          import re
+          manifest = Path('android/app/src/main/AndroidManifest.xml')
+          content = manifest.read_text(encoding='utf-8')
+          updated, count = re.subn(r'android:label="[^"]*"', 'android:label="EF Persian"', content, count=1)
+          if count == 0:
+              updated, count = re.subn(r'<application\b', '<application android:label="EF Persian"', content, count=1)
+          if count != 1:
+              raise SystemExit('Could not set Android app display name.')
+          manifest.write_text(updated, encoding='utf-8')
+          if 'android:label="EF Persian"' not in manifest.read_text(encoding='utf-8'):
+              raise SystemExit('Android display name verification failed.')
+          print('Verified Android launcher name: EF Persian')
+          PYCODE
+
+      - name: Set Android compile SDK to 36
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          import re
+
+          candidates = [Path("android/app/build.gradle.kts"), Path("android/app/build.gradle")]
+          gradle_file = next((path for path in candidates if path.is_file()), None)
+          if gradle_file is None:
+              raise SystemExit("ERROR: Android app Gradle file was not generated.")
+
+          content = gradle_file.read_text(encoding="utf-8")
+          if gradle_file.suffix == ".kts":
+              pattern = re.compile(r"(?m)^(\s*compileSdk\s*=\s*).+$")
+              replacement = r"\g<1>36"
+          else:
+              pattern = re.compile(r"(?m)^(\s*compileSdk(?:Version)?\s+).+$")
+              replacement = r"\g<1>36"
+
+          updated, count = pattern.subn(replacement, content, count=1)
+          if count != 1:
+              raise SystemExit(
+                  f"ERROR: Expected exactly one compileSdk setting in {gradle_file}, found {count}."
+              )
+
+          gradle_file.write_text(updated, encoding="utf-8")
+          verified = gradle_file.read_text(encoding="utf-8")
+          if not re.search(r"(?m)^\s*compileSdk(?:Version)?\s*(?:=\s*)?36\s*$", verified):
+              raise SystemExit("ERROR: compileSdk was not successfully set to 36.")
+          print(f"Verified: {gradle_file} uses compileSdk 36.")
+          PYCODE
+
+      - name: Ensure internet permission for release APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          if not manifest.is_file():
+              raise SystemExit("ERROR: AndroidManifest.xml was not generated.")
+
+          content = manifest.read_text(encoding="utf-8")
+          permissions = ['android.permission.INTERNET', 'android.permission.REQUEST_INSTALL_PACKAGES']
+
+          for permission in permissions:
+              if permission not in content:
+                  updated, count = re.subn(
+                      r'(<manifest\b[^>]*>)',
+                      r'\1\n    <uses-permission android:name="' + permission + '" />',
+                      content,
+                      count=1,
+                  )
+                  if count != 1:
+                      raise SystemExit(f"ERROR: Could not insert {permission} into AndroidManifest.xml.")
+                  content = updated
+          manifest.write_text(content, encoding="utf-8")
+          verified = manifest.read_text(encoding="utf-8")
+          for permission in permissions:
+              if permission not in verified:
+                  raise SystemExit(f"ERROR: {permission} is still missing.")
+          print("Verified: internet and package-install permissions are present.")
+          PY
+
+      - name: Configure Myket release signing
+        working-directory: ${{ env.PROJECT_DIR }}
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_KEYSTORE_BASE64:-}" ] || [ -z "${ANDROID_KEYSTORE_PASSWORD:-}" ] || [ -z "${ANDROID_KEY_ALIAS:-}" ] || [ -z "${ANDROID_KEY_PASSWORD:-}" ]; then
+            echo "ERROR: Release signing secrets are missing. Add ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD in GitHub repository Actions secrets. Do not publish a debug-signed APK."
+            exit 1
+          fi
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/app/upload-keystore.jks
+          cat > android/key.properties <<EOF
+          storePassword=$ANDROID_KEYSTORE_PASSWORD
+          keyPassword=$ANDROID_KEY_PASSWORD
+          keyAlias=$ANDROID_KEY_ALIAS
+          storeFile=upload-keystore.jks
+          EOF
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          import re
+          kts = Path('android/app/build.gradle.kts')
+          groovy = Path('android/app/build.gradle')
+          if kts.exists():
+              p = kts
+              s = p.read_text(encoding='utf-8')
+              imports = 'import java.io.FileInputStream\nimport java.util.Properties\n'
+              if 'import java.util.Properties' not in s:
+                  s = imports + s
+              props = 'val keystoreProperties = Properties()\nval keystorePropertiesFile = rootProject.file("key.properties")\nif (keystorePropertiesFile.exists()) { keystoreProperties.load(FileInputStream(keystorePropertiesFile)) }\n\n'
+              if 'val keystoreProperties = Properties()' not in s:
+                  m = re.search(r'(?m)^plugins\s*\{[^}]*\}\s*', s)
+                  if m: s = s[:m.end()] + '\n' + props + s[m.end():]
+                  else: s = props + s
+              signing = '''    signingConfigs {
+                  create("release") {
+                      keyAlias = keystoreProperties["keyAlias"] as String
+                      keyPassword = keystoreProperties["keyPassword"] as String
+                      storeFile = file(keystoreProperties["storeFile"] as String)
+                      storePassword = keystoreProperties["storePassword"] as String
+                  }
+              }
+          '''
+              if 'create("release")' not in s:
+                  s, n = re.subn(r'(?m)^android\s*\{', 'android {\n' + signing, s, count=1)
+                  if n != 1: raise SystemExit('Could not add release signing config to build.gradle.kts')
+              if re.search(r'signingConfig\s*=\s*signingConfigs\.getByName\("debug"\)', s):
+                  s = re.sub(r'signingConfig\s*=\s*signingConfigs\.getByName\("debug"\)', 'signingConfig = signingConfigs.getByName("release")', s, count=1)
+              elif re.search(r'buildTypes\s*\{', s):
+                  s, n = re.subn(r'(release\s*\{)', r'\1\n            signingConfig = signingConfigs.getByName("release")', s, count=1)
+                  if n != 1: raise SystemExit('Could not attach release signing config in build.gradle.kts')
+              else: raise SystemExit('Could not find release build type in build.gradle.kts')
+          elif groovy.exists():
+              p = groovy
+              s = p.read_text(encoding='utf-8')
+              if 'import java.io.FileInputStream' not in s:
+                  s = 'import java.io.FileInputStream\nimport java.util.Properties\n' + s
+              props = "def keystoreProperties = new Properties()\ndef keystorePropertiesFile = rootProject.file('key.properties')\nif (keystorePropertiesFile.exists()) { keystoreProperties.load(new FileInputStream(keystorePropertiesFile)) }\n\n"
+              if 'def keystoreProperties = new Properties()' not in s:
+                  m = re.search(r'(?m)^plugins\s*\{[^}]*\}\s*', s)
+                  if m: s = s[:m.end()] + '\n' + props + s[m.end():]
+                  else: s = props + s
+              signing = '''    signingConfigs {
+                  release {
+                      keyAlias keystoreProperties['keyAlias']
+                      keyPassword keystoreProperties['keyPassword']
+                      storeFile file(keystoreProperties['storeFile'])
+                      storePassword keystoreProperties['storePassword']
+                  }
+              }
+          '''
+              if 'signingConfigs {' not in s:
+                  s, n = re.subn(r'(?m)^android\s*\{', 'android {\n' + signing, s, count=1)
+                  if n != 1: raise SystemExit('Could not add release signing config to build.gradle')
+              if 'signingConfig signingConfigs.debug' in s:
+                  s = s.replace('signingConfig signingConfigs.debug', 'signingConfig signingConfigs.release', 1)
+              elif re.search(r'buildTypes\s*\{', s):
+                  s, n = re.subn(r'(release\s*\{)', r'\1\n            signingConfig signingConfigs.release', s, count=1)
+                  if n != 1: raise SystemExit('Could not attach release signing config in build.gradle')
+              else: raise SystemExit('Could not find release build type in build.gradle')
+          else:
+              raise SystemExit('Android app Gradle file not found')
+          p.write_text(s, encoding='utf-8')
+          print('Configured release signing; APK will not use the debug key.')
+          PYCODE
+
+      - name: Install dependencies
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: flutter pub get
+
+      - name: Generate launcher icons
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: dart run flutter_launcher_icons
+
+      - name: Analyze Flutter project
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: flutter analyze --no-fatal-infos
+
+      - name: Build release APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: flutter build apk --release
+
+      - name: Verify APK release signature
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="$PROJECT_DIR/build/app/outputs/flutter-apk/app-release.apk"
+          test -s "$APK"
+          APKSIGNER="$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -type f -name apksigner -print | sort -V | tail -n 1)"
+          if [ -z "$APKSIGNER" ]; then
+            echo "ERROR: apksigner was not found."
+            exit 1
+          fi
+          "$APKSIGNER" verify --verbose --print-certs "$APK" | tee signing-verification.txt
+          grep -q "Verifies" signing-verification.txt
+          echo "Release APK signature verification passed."
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: EF-Persian-APK
+          path: ${{ env.PROJECT_DIR }}/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+          
